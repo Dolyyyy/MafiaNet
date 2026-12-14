@@ -102,6 +102,32 @@ Tuning Parameters
    peer->Send(&bs, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, 0, addr, false);  // Channel 0
    peer->Send(&bs2, MafiaNet::Priority::High, MafiaNet::Reliability::ReliableOrdered, 1, addr, false); // Channel 1
 
+MTU Black Holes
+---------------
+
+The handshake probes the path MTU in one direction only. A tunnel that drops, rather than
+fragments, datagrams over its ceiling on the other direction (OpenVPN and friends) lets the
+connection establish and then black-holes its large datagrams. The reliability layer detects this
+and steps the connection's MTU down one rung of the same ladder (1400, 1280, 1024, 576),
+re-splitting every queued message that no longer fits. ``GetMTUSize()`` reports the new size and
+``RakNetStatistics::mtuStepDowns`` counts the steps. A step is permanent for the connection.
+
+It steps down only on a size-specific signature: a packet that would shrink at the next rung has
+gone unacknowledged through 4 transmissions, and 12 resend rounds in a row have each seen such a
+large packet fail, without a datagram of their size being acknowledged in between. Ordinary loss
+hits datagrams of every size, so on a lossy link some large datagrams still get through and the
+count starts over; a black hole drops them all. Failures detected together, such as the many
+fragments of a bulk transfer whose timeouts expire at once, count as one round. Detection
+therefore takes about 12 retransmission timeouts.
+
+.. note::
+
+   In the 0.26.x line this detector is a sender-side backport of #97 (issue #94) and changes
+   nothing on the wire, so a 0.26.x peer with it talks to an unmodified 0.26.0 peer. The re-split
+   header of #97 (issues #92 and #93: exactly-once delivery of a message re-split after a
+   step-down) is a wire change and is not part of it; with step-downs now limited to real black
+   holes, that path is rarely taken.
+
 Statistics Monitoring
 ---------------------
 
@@ -115,6 +141,7 @@ Statistics Monitoring
    stats.bytesInSendBuffer;          // Pending bytes
    stats.packetlossLastSecond;       // Recent packet loss
    stats.BPSLimitByCongestionControl; // Current bandwidth limit
+   stats.mtuStepDowns;               // MTU black-hole step-downs
 
 See Also
 --------

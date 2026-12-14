@@ -76,12 +76,15 @@ protected:
 	// deterministically, to model plain loss.
 	int aToBLossPercent;
 	uint32_t lcgState;
+	// The same for b->a datagrams (acks, mostly), from a stream of its own.
+	int bToALossPercent;
+	uint32_t bToALcgState;
 
 	std::vector<std::vector<unsigned char>> received; // complete messages b got
 	std::vector<BitSize_t> receivedBits;              // their exact bit lengths
 
 	RelLayerBlackHole()
-	    : updateBitStream(MAXIMUM_MTU_SIZE), now(0), aToBDropOverBytes(MAXIMUM_MTU_SIZE), aToBLossPercent(0), lcgState(0x12345678)
+	    : updateBitStream(MAXIMUM_MTU_SIZE), now(0), aToBDropOverBytes(MAXIMUM_MTU_SIZE), aToBLossPercent(0), lcgState(0x12345678), bToALossPercent(0), bToALcgState(0x9E3779B9)
 	{
 	}
 
@@ -116,10 +119,18 @@ protected:
 		return false;
 	}
 
-	void SendFromA(const std::vector<unsigned char> &payload)
+	bool DropBToA()
+	{
+		if (bToALossPercent == 0)
+			return false;
+		bToALcgState = bToALcgState * 1664525u + 1013904223u;
+		return (int) ((bToALcgState >> 8) % 100u) < bToALossPercent;
+	}
+
+	void SendFromA(const std::vector<unsigned char> &payload, MafiaNet::Reliability reliability = MafiaNet::Reliability::ReliableOrdered)
 	{
 		ASSERT_TRUE(a.Send((char *) &payload[0], BYTES_TO_BITS((BitSize_t) payload.size()),
-		                   MafiaNet::Priority::Medium, MafiaNet::Reliability::ReliableOrdered, 0, true, TEST_MTU, now, 0));
+		                   MafiaNet::Priority::Medium, reliability, 0, true, TEST_MTU, now, 0));
 	}
 
 	// One 10ms tick: update both layers, then deliver the surviving datagrams.
@@ -140,7 +151,10 @@ protected:
 
 		for (size_t i = 0; i < bSock.sent.size(); i++)
 		{
-			// The return path is clean: the black hole under test is one-directional.
+			// The black hole under test is one-directional: the return path only
+			// ever sees plain loss.
+			if (DropBToA())
+				continue;
 			a.HandleSocketReceiveFromConnectedPlayer(&bSock.sent[i][0], (unsigned int) bSock.sent[i].size(),
 			                                         bAddr, handlers, TEST_MTU, &aSock, &rnr, now, updateBitStream);
 		}
@@ -171,6 +185,13 @@ protected:
 				return false;
 		}
 		return received.size() >= wantMessages;
+	}
+
+	// Runs \a ms of simulated time regardless of what arrives.
+	void PumpFor(int ms)
+	{
+		for (int elapsed = 0; elapsed < ms; elapsed += 10)
+			Tick();
 	}
 
 	static std::vector<unsigned char> PatternMessage(size_t bytes, unsigned char seed)
@@ -314,6 +335,52 @@ TEST_F(RelLayerBlackHole, OrdinaryPacketLossDoesNotShrinkTheMtu)
 	ASSERT_TRUE(PumpUntilReceived(1, 60000));
 	EXPECT_EQ(msg, received[0]);
 	EXPECT_EQ(TEST_MTU, a.GetCurrentMtuBytes());
+}
+
+// --- Issue #94: ordinary loss must not look like a black hole -------------------------------------
+
+unsigned int StepDowns(MafiaNet::ReliabilityLayer &layer)
+{
+	MafiaNet::RakNetStatistics stats;
+	layer.GetStatistics(&stats);
+	return stats.mtuStepDowns;
+}
+
+TEST_F(RelLayerBlackHole, TwentyPercentLossEachWayNeverStepsDown)
+{
+	// Loss hits acks as well as data, so a large packet fails a transmission with probability
+	// 1-(0.8)^2 = 36%, and four failures in a row -- the old trigger on its own -- happen to about 1
+	// large packet in 60. Hundreds of large packets each way must cross without a single step-down:
+	// the large ones that do get through show the path carries their size.
+	aToBLossPercent = 20;
+	bToALossPercent = 20;
+
+	const size_t count = 300;
+	for (size_t i = 0; i < count; i++)
+	{
+		// Alternately one datagram over the 1280 rung, and a message split into two such fragments.
+		SendFromA(PatternMessage(i % 2 == 0 ? 1330 : 2600, (unsigned char) i), MafiaNet::Reliability::Reliable);
+		PumpFor(50);
+	}
+	ASSERT_TRUE(PumpUntilReceived(count, 600000)) << received.size() << " of " << count << " delivered";
+	EXPECT_EQ(0u, StepDowns(a));
+	EXPECT_EQ(TEST_MTU, a.GetCurrentMtuBytes());
+}
+
+TEST_F(RelLayerBlackHole, ALoneLargePacketInABlackHoleStillStepsDown)
+{
+	// The slowest case for the size-specific evidence: one datagram over the rung and nothing else in
+	// flight, so every failure counted is a resend of that one packet. It must still step down and arrive.
+	aToBDropOverBytes = 1100;
+
+	std::vector<unsigned char> msg = PatternMessage(1330, 53);
+	SendFromA(msg);
+
+	ASSERT_TRUE(PumpUntilReceived(1, 150000));
+	EXPECT_EQ(msg, received[0]);
+	// 1400 -> 1280, which is still over the 1100-byte ceiling, -> 1024.
+	EXPECT_EQ(2u, StepDowns(a));
+	EXPECT_EQ(1024, a.GetCurrentMtuBytes());
 }
 
 } // namespace

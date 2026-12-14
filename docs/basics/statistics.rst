@@ -109,6 +109,8 @@ Statistics Fields Reference
      - Packet loss percentage (0.0-1.0)
    * - ``bandwidthExceededStatistic``
      - True if sending faster than bandwidth
+   * - ``mtuStepDowns``
+     - Times the connection stepped its MTU one rung down because the path dropped its large datagrams. See :doc:`../advanced/congestion-control`
 
 Displaying Statistics
 ---------------------

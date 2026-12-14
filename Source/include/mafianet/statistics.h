@@ -103,6 +103,12 @@ struct RAK_DLL_EXPORT RakNetStatistics
 	/// What is the average total packetloss over the lifetime of the connection?
 	float packetlossTotal;
 
+	/// How many times this connection stepped its MTU one rung down because the
+	/// path dropped its large datagrams (an in-session path-MTU black hole).
+	/// Each step is permanent for the life of the connection; see
+	/// RakPeerInterface::GetMTUSize() for the size now in use.
+	unsigned int mtuStepDowns;
+
 	RakNetStatistics &operator+=(const RakNetStatistics &other)
 	{
 		unsigned i;
@@ -117,6 +123,8 @@ struct RAK_DLL_EXPORT RakNetStatistics
 			valueOverLastSecond[i] += other.valueOverLastSecond[i];
 			runningTotal[i] += other.runningTotal[i];
 		}
+
+		mtuStepDowns += other.mtuStepDowns;
 
 		return *this;
 	}
